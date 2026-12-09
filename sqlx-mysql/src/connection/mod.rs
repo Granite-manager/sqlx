@@ -74,6 +74,22 @@ impl MySqlConnection {
         self.inner.app_tag = tag;
     }
 
+    /// granite patch: queues `sql`, a text query whose answer is a plain OK
+    /// (`SET @x = 1`), to go out with the next command in one write, so it
+    /// costs no round trip of its own. Its OK is read before that command's
+    /// answer; if it fails instead, the next command fails with its error and
+    /// the connection is not used again. `sql` must be one statement that
+    /// returns no rows.
+    pub async fn queue_query(&mut self, sql: &str) -> Result<(), Error> {
+        self.inner.stream.wait_until_ready().await?;
+        self.inner.stream.sequence_id = 0;
+        self.inner
+            .stream
+            .write_packet(crate::protocol::text::Query(sql))?;
+        self.inner.stream.pending_ok += 1;
+        Ok(())
+    }
+
     pub(crate) fn in_transaction(&self) -> bool {
         self.inner
             .status_flags

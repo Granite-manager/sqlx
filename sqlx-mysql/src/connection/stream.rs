@@ -35,6 +35,11 @@ pub struct MySqlStream<S = Box<dyn Socket>> {
     pub(crate) in_command: bool,
     // granite patch: a packet's header was read but not its payload.
     pub(crate) mid_packet: bool,
+    // granite patch: queued commands (`MySqlConnection::queue_query`) whose
+    // OK has not been read yet. They were written while nothing else was
+    // awaited, so their answers come before any later command's: the next
+    // read takes them first.
+    pub(crate) pending_ok: usize,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -77,6 +82,7 @@ impl<S: Socket> MySqlStream<S> {
             is_tls: false,
             in_command: false,
             mid_packet: false,
+            pending_ok: 0,
         }
     }
 
@@ -92,7 +98,11 @@ impl<S: Socket> MySqlStream<S> {
             ));
         }
 
-        if !self.socket.write_buffer().is_empty() {
+        // granite patch: queued commands alone wait in the buffer for the
+        // next command, to go out with it in one write.
+        if !self.socket.write_buffer().is_empty()
+            && !(self.waiting.is_empty() && self.pending_ok > 0)
+        {
             self.socket.flush().await?;
         }
 
@@ -173,6 +183,22 @@ impl<S: Socket> MySqlStream<S> {
     // receive the next packet from the database server
     // may block (async) on more data from the server
     pub(crate) async fn recv_packet(&mut self) -> Result<Packet<Bytes>, Error> {
+        // granite patch: the answers of queued commands come first.
+        while self.pending_ok > 0 {
+            let answer = self.recv_packet_part().await?;
+            self.pending_ok -= 1;
+            if answer.first() != Some(&0x00) {
+                // The command after it is still to be read: the connection
+                // cannot be used again (see `in_command`).
+                self.in_command = true;
+                if answer.first() == Some(&0xff) {
+                    return Err(
+                        MySqlDatabaseError(ErrPacket::decode_with(answer, self.capabilities)?).into(),
+                    );
+                }
+                return Err(err_protocol!("a queued command did not answer OK"));
+            }
+        }
         let payload = self.recv_packet_part().await?;
         let payload = if payload.len() < 0xFF_FF_FF {
             payload
@@ -260,6 +286,7 @@ impl<S: Socket> MySqlStream<S> {
             is_tls: self.is_tls,
             in_command: self.in_command,
             mid_packet: self.mid_packet,
+            pending_ok: self.pending_ok,
         }
     }
 }

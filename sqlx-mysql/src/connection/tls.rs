@@ -114,6 +114,7 @@ impl WithSocket for MapStream {
             is_tls: true,
             in_command: false,
             mid_packet: false,
+            pending_ok: 0,
         }
     }
 }
