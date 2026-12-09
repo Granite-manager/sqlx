@@ -53,9 +53,27 @@ pub(crate) struct MySqlConnectionInner {
     result_metadata: crate::HashMap<u32, executor::ResultMetadata>,
 
     log_settings: LogSettings,
+
+    // granite patch: a value the application keeps with this connection
+    // (see `MySqlConnection::app_tag`)
+    app_tag: i64,
 }
 
 impl MySqlConnection {
+    /// granite patch: a value the application keeps with this connection for
+    /// as long as it lives, 0 when it is new. The pool hands connections out
+    /// in any order, so this is where a pool's callbacks can remember what
+    /// they last set on the server's session (a user variable, say) and skip
+    /// setting it again.
+    pub fn app_tag(&self) -> i64 {
+        self.inner.app_tag
+    }
+
+    /// granite patch: sets [`Self::app_tag`].
+    pub fn set_app_tag(&mut self, tag: i64) {
+        self.inner.app_tag = tag;
+    }
+
     pub(crate) fn in_transaction(&self) -> bool {
         self.inner
             .status_flags
