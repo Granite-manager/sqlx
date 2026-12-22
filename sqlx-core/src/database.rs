@@ -55,9 +55,14 @@
 
 use std::fmt::Debug;
 
+use futures_core::future::BoxFuture;
+
 use crate::arguments::Arguments;
 use crate::column::Column;
 use crate::connection::Connection;
+use crate::error::Error;
+use crate::executor::Execute;
+use crate::pool::Pool;
 use crate::row::Row;
 
 use crate::statement::Statement;
@@ -108,6 +113,24 @@ pub trait Database: 'static + Sized + Send + Debug {
 
     /// The schemes for database URLs that should match this driver.
     const URL_SCHEMES: &'static [&'static str];
+
+    /// granite patch: called when `pool` itself is asked to run `query`
+    /// (keeping at most `keep` rows): the driver may run it its own way
+    /// (sqlx-mysql's `together`), or give it back for a connection of the
+    /// pool to run.
+    #[doc(hidden)]
+    #[allow(clippy::type_complexity)]
+    fn run_on_pool<'e, 'q: 'e, E>(
+        pool: &Pool<Self>,
+        query: E,
+        keep: usize,
+    ) -> Result<BoxFuture<'e, Result<(Vec<Self::Row>, Self::QueryResult), Error>>, E>
+    where
+        E: 'q + Execute<'q, Self>,
+    {
+        let _ = (pool, keep);
+        Err(query)
+    }
 }
 
 /// A [`Database`] that maintains a client-side cache of prepared statements.

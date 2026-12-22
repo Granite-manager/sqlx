@@ -11,6 +11,7 @@ use crate::protocol::statement::{
 };
 use crate::protocol::text::{ColumnDefinition, Query, TextRow};
 use crate::statement::{MySqlStatement, MySqlStatementMetadata};
+use crate::together::{fail, Job};
 use crate::HashMap;
 use crate::{
     MySql, MySqlArguments, MySqlColumn, MySqlConnection, MySqlQueryResult, MySqlRow, MySqlTypeInfo,
@@ -23,7 +24,7 @@ use futures_core::Stream;
 use futures_util::TryStreamExt;
 use sqlx_core::column::{ColumnOrigin, TableColumn};
 use sqlx_core::sql_str::SqlStr;
-use std::{pin::pin, sync::Arc};
+use std::{collections::VecDeque, pin::pin, sync::Arc};
 
 impl MySqlConnection {
     async fn prepare_statement(
@@ -38,6 +39,11 @@ impl MySqlConnection {
             .send_packet(Prepare { query: sql })
             .await?;
 
+        self.read_prepared().await
+    }
+
+    /// The answer to a `Prepare`.
+    async fn read_prepared(&mut self) -> Result<(u32, MySqlStatementMetadata), Error> {
         let ok: PrepareOk = self.inner.stream.recv().await?;
 
         // the parameter definitions are very unreliable so we skip over them
@@ -83,7 +89,17 @@ impl MySqlConnection {
         }
 
         let (id, metadata) = self.prepare_statement(sql).await?;
+        self.keep_statement(sql, id, &metadata).await?;
 
+        Ok((id, metadata))
+    }
+
+    async fn keep_statement(
+        &mut self,
+        sql: &str,
+        id: u32,
+        metadata: &MySqlStatementMetadata,
+    ) -> Result<(), Error> {
         // in case of the cache being full, close the least recently used statement
         if let Some((id, _)) = self
             .inner
@@ -97,7 +113,7 @@ impl MySqlConnection {
                 .await?;
         }
 
-        Ok((id, metadata))
+        Ok(())
     }
 
     #[allow(clippy::needless_lifetimes)]
@@ -403,10 +419,7 @@ impl MySqlConnection {
         // response nobody asked for (see `MySqlStream::in_command`).
         self.inner.stream.in_command = true;
 
-        let mut columns = Arc::new(Vec::new());
         let mut cached_statement = None;
-        let mut rows = Vec::new();
-        let mut done = MySqlQueryResult::default();
 
         let format = {
             let sql = logger.sql().as_str();
@@ -453,6 +466,23 @@ impl MySqlConnection {
                 MySqlValueFormat::Text
             }
         };
+
+        self.read_all(&mut logger, format, cached_statement, keep)
+            .await
+    }
+
+    /// Reads the whole answer to the statement `Waiting::Result` stands for
+    /// (see [`Self::run_all`]).
+    async fn read_all(
+        &mut self,
+        logger: &mut QueryLogger,
+        format: MySqlValueFormat,
+        cached_statement: Option<u32>,
+        keep: usize,
+    ) -> Result<(Vec<MySqlRow>, MySqlQueryResult), Error> {
+        let mut columns = Arc::new(Vec::new());
+        let mut rows = Vec::new();
+        let mut done = MySqlQueryResult::default();
 
         loop {
             let mut packet = self.inner.stream.recv_packet().await?;
@@ -544,6 +574,185 @@ impl MySqlConnection {
                 });
             }
         }
+    }
+}
+
+/// granite patch: how many bytes of commands go out before their answers are
+/// read: less than the socket buffers of the two ends hold, so neither end
+/// waits for the other to read.
+const TOGETHER_BYTES: usize = 32 * 1024;
+
+/// granite patch: statements sent together (see `crate::together`).
+impl MySqlConnection {
+    /// Runs `jobs` in order, the reads next to each other in one write.
+    pub(crate) async fn run_together(&mut self, jobs: Vec<Job>) {
+        let mut jobs = VecDeque::from(jobs);
+        while let Some(mut first) = jobs.pop_front() {
+            let mut reads = VecDeque::new();
+            if self.goes_together(&first) {
+                while reads.len() + 1 < self.inner.cache_statement.capacity()
+                    && jobs.front().is_some_and(|next| self.goes_together(next))
+                {
+                    reads.extend(jobs.pop_front());
+                }
+            }
+            if reads.is_empty() {
+                let arguments = first.arguments.take();
+                let outcome = self
+                    .run_all(first.sql.clone(), arguments, first.persistent, first.keep)
+                    .await;
+                first.finish(outcome);
+                continue;
+            }
+            reads.push_front(first);
+            if let Err(error) = self.run_reads(&mut reads).await {
+                // Nothing more can be read from this connection.
+                reads.extend(jobs);
+                return fail(reads, error);
+            }
+        }
+    }
+
+    /// A write goes by itself (what waits for one is sent with it, see
+    /// [`Self::queue_before_write`]), and so does a statement that is not kept.
+    fn goes_together(&self, job: &Job) -> bool {
+        job.persistent
+            && job.arguments.is_some()
+            && self.inner.cache_statement.is_enabled()
+            && !super::may_write(job.sql.as_str())
+    }
+
+    /// Runs `jobs`, each of which [`Self::goes_together`]. A job leaves the
+    /// queue once it has its outcome, an error of its own included; an error
+    /// that ends the connection is returned.
+    async fn run_reads(&mut self, jobs: &mut VecDeque<Job>) -> Result<(), Error> {
+        self.inner.stream.wait_until_ready().await?;
+        // Until every answer is read, nobody else can use the connection.
+        self.inner.stream.in_command = true;
+
+        let mut statements = self.statements_of(jobs).await?;
+        while !jobs.is_empty() {
+            let mut sent = 0;
+            while sent < jobs.len() && !self.enough_to_send() {
+                if let (Ok(statement), Some(arguments)) = (&statements[sent], &jobs[sent].arguments)
+                {
+                    self.inner.stream.sequence_id = 0;
+                    self.inner.stream.write_packet(StatementExecute {
+                        statement: *statement,
+                        arguments,
+                    })?;
+                }
+                sent += 1;
+            }
+            self.inner.stream.flush().await?;
+
+            for statement in statements.drain(..sent) {
+                let outcome = match statement {
+                    Ok(statement) => {
+                        let mut logger =
+                            QueryLogger::new(jobs[0].sql.clone(), self.inner.log_settings.clone());
+                        self.inner.stream.waiting.push_back(Waiting::Result);
+                        let read = self
+                            .read_all(
+                                &mut logger,
+                                MySqlValueFormat::Binary,
+                                Some(statement),
+                                jobs[0].keep,
+                            )
+                            .await;
+                        match read {
+                            Ok(read) => Ok(read),
+                            Err(error) => Err(self.said_by_server(error)?),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                if let Some(job) = jobs.pop_front() {
+                    job.finish(outcome);
+                }
+            }
+        }
+
+        self.inner.stream.in_command = false;
+        Ok(())
+    }
+
+    /// The statement of each of `jobs`; those not kept yet are prepared, in
+    /// one write as well.
+    async fn statements_of(
+        &mut self,
+        jobs: &VecDeque<Job>,
+    ) -> Result<VecDeque<Result<u32, Error>>, Error> {
+        // This also makes the ones known the last to leave a full cache.
+        let missing: Vec<bool> = jobs
+            .iter()
+            .map(|job| {
+                let known = self.inner.cache_statement.get_mut(job.sql.as_str());
+                known.is_none()
+            })
+            .collect();
+        let mut refused: Vec<Option<Error>> = jobs.iter().map(|_| None).collect();
+
+        let mut sent = 0;
+        while sent < jobs.len() {
+            let from = sent;
+            while sent < jobs.len() && !self.enough_to_send() {
+                if missing[sent] {
+                    self.inner.stream.sequence_id = 0;
+                    self.inner.stream.write_packet(Prepare {
+                        query: jobs[sent].sql.as_str(),
+                    })?;
+                }
+                sent += 1;
+            }
+            if !missing[from..sent].contains(&true) {
+                continue;
+            }
+            self.inner.stream.flush().await?;
+            for at in (from..sent).filter(|&at| missing[at]) {
+                match self.read_prepared().await {
+                    Ok((id, metadata)) => {
+                        self.keep_statement(jobs[at].sql.as_str(), id, &metadata)
+                            .await?;
+                    }
+                    Err(error) => refused[at] = Some(self.said_by_server(error)?),
+                }
+            }
+        }
+
+        Ok(jobs
+            .iter()
+            .zip(refused)
+            .map(|(job, refused)| {
+                if let Some(error) = refused {
+                    return Err(error);
+                }
+                let given = job.arguments.as_ref().map_or(0, |it| it.types.len());
+                match self.inner.cache_statement.get_mut(job.sql.as_str()) {
+                    Some((statement, metadata)) if metadata.parameters == given => Ok(*statement),
+                    Some((_, metadata)) => Err(err_protocol!(
+                        "prepared statement expected {} parameters but {given} parameters were provided",
+                        metadata.parameters,
+                    )),
+                    None => Err(err_protocol!("a prepared statement was not kept")),
+                }
+            })
+            .collect())
+    }
+
+    fn enough_to_send(&self) -> bool {
+        self.inner.stream.write_buffer().get().len() >= TOGETHER_BYTES
+    }
+
+    /// `error`, if it is the server's whole answer to one command, so the
+    /// next answer can be read; any other error is returned as the `Err`.
+    fn said_by_server(&mut self, error: Error) -> Result<Error, Error> {
+        // `recv_packet` says so by ending the command.
+        if self.inner.stream.in_command {
+            return Err(error);
+        }
+        self.inner.stream.in_command = true;
+        Ok(error)
     }
 }
 

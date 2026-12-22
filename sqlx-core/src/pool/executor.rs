@@ -43,6 +43,11 @@ where
     where
         E: 'q + Execute<'q, Self::Database>,
     {
+        // granite patch: see `Database::run_on_pool`
+        let query = match DB::run_on_pool(self, query, 1) {
+            Ok(running) => return Box::pin(async move { Ok(running.await?.0.pop()) }),
+            Err(query) => query,
+        };
         let pool = self.clone();
 
         Box::pin(async move { pool.acquire().await?.fetch_optional(query).await })
@@ -55,6 +60,10 @@ where
     where
         E: 'q + Execute<'q, Self::Database>,
     {
+        let query = match DB::run_on_pool(self, query, usize::MAX) {
+            Ok(running) => return Box::pin(async move { Ok(running.await?.0) }),
+            Err(query) => query,
+        };
         let pool = self.clone();
 
         Box::pin(async move { pool.acquire().await?.fetch_all(query).await })
@@ -64,6 +73,10 @@ where
     where
         E: 'q + Execute<'q, Self::Database>,
     {
+        let query = match DB::run_on_pool(self, query, 0) {
+            Ok(running) => return Box::pin(async move { Ok(running.await?.1) }),
+            Err(query) => query,
+        };
         let pool = self.clone();
 
         Box::pin(async move { pool.acquire().await?.execute(query).await })

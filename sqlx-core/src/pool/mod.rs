@@ -267,6 +267,12 @@ pub struct CloseEvent {
 }
 
 impl<DB: Database> Pool<DB> {
+    /// granite patch: whether both are handles of the same pool.
+    #[doc(hidden)]
+    pub fn same_as(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Create a new connection pool with a default pool configuration and
     /// the given connection URL, and immediately establish one connection.
     ///

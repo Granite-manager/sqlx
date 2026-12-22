@@ -436,7 +436,9 @@ where
         F: 'e,
         O: 'e,
     {
-        self.fetch(executor).try_collect().await
+        // granite patch: see `QueryAs::fetch_all`.
+        let rows = executor.fetch_all(self.inner).await?;
+        rows.into_iter().map(self.mapper).collect()
     }
 
     /// Execute the query, returning the first row or [`Error::RowNotFound`] otherwise.
