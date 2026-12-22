@@ -110,6 +110,8 @@ impl MySqlConnection {
     {
         let mut logger = QueryLogger::new(sql, self.inner.log_settings.clone());
 
+        // granite patch: see `MySqlConnection::queue_before_write`
+        self.queue_waiting(logger.sql().as_str()).await?;
         self.inner.stream.wait_until_ready().await?;
         self.inner.stream.waiting.push_back(Waiting::Result);
         // granite patch: until the query is sent, `waiting` expects a
@@ -307,7 +309,8 @@ impl MySqlConnection {
 /// difference (the schema changed) decodes them anew, as upstream always does.
 #[derive(Clone)]
 pub(crate) struct ResultMetadata {
-    definitions: Arc<[Box<[u8]>]>,
+    // every definition's packet, header included, one after another
+    definitions: Arc<[u8]>,
     columns: Arc<Vec<MySqlColumn>>,
     column_names: Arc<HashMap<UStr, usize>>,
 }
@@ -328,47 +331,30 @@ async fn recv_result_metadata_reusing(
         ));
     }
 
-    let last = known
-        .get(&id)
-        .filter(|last| last.definitions.len() == num_columns)
-        .cloned();
-    let mut same = last.is_some();
-    // the definitions received, kept only once one differs
-    let mut received: Vec<bytes::Bytes> = Vec::new();
+    if let Some(last) = known.get(&id) {
+        if last.columns.len() == num_columns && stream.skip_if_next(&last.definitions).await? {
+            stream.maybe_recv_eof().await?;
+
+            return Ok((Arc::clone(&last.columns), Arc::clone(&last.column_names)));
+        }
+    }
+
+    let mut definitions = Vec::new();
+    let mut columns = Vec::with_capacity(num_columns);
+    let mut column_names = HashMap::with_capacity(num_columns);
 
     for ordinal in 0..num_columns {
         let packet = stream.recv_packet().await?.0;
 
-        if same {
-            if let Some(last) = &last {
-                if last.definitions[ordinal][..] == packet[..] {
-                    continue;
-                }
-                received.reserve(num_columns);
-                received.extend(
-                    last.definitions[..ordinal]
-                        .iter()
-                        .map(|definition| bytes::Bytes::copy_from_slice(definition)),
-                );
-            }
-            same = false;
-        }
+        // the header it came with (a definition is far below 16 MiB)
+        #[allow(clippy::cast_possible_truncation)]
+        let len = (packet.len() as u32).to_le_bytes();
+        definitions.extend_from_slice(&[len[0], len[1], len[2]]);
+        definitions.push(stream.sequence_id.wrapping_sub(1));
+        definitions.extend_from_slice(&packet);
 
-        received.push(packet);
-    }
-
-    stream.maybe_recv_eof().await?;
-
-    if let (true, Some(last)) = (same, last) {
-        return Ok((last.columns, last.column_names));
-    }
-
-    let mut columns = Vec::with_capacity(num_columns);
-    let mut column_names = HashMap::with_capacity(num_columns);
-
-    for (ordinal, packet) in received.iter().enumerate() {
         let def = <ColumnDefinition as sqlx_core::io::ProtocolDecode<'_, _>>::decode_with(
-            packet.clone(),
+            packet,
             stream.capabilities,
         )?;
         let column = recv_next_result_column(&def, ordinal)?;
@@ -377,8 +363,10 @@ async fn recv_result_metadata_reusing(
         columns.push(column);
     }
 
+    stream.maybe_recv_eof().await?;
+
     let metadata = ResultMetadata {
-        definitions: received.iter().map(|packet| packet[..].into()).collect(),
+        definitions: definitions.into(),
         columns: Arc::new(columns),
         column_names: Arc::new(column_names),
     };
@@ -396,14 +384,19 @@ impl MySqlConnection {
     /// once: the same commands and packets in the same order, the rows
     /// pushed onto a `Vec` here instead of handed up one at a time through
     /// two streams (`run`'s and `fetch_many`'s) and the caller's collect.
+    /// Every row is read, at most `keep` are kept; what the statement did
+    /// (rows affected, the last id) comes with them.
     async fn run_all(
         &mut self,
         sql: SqlStr,
         arguments: Option<MySqlArguments>,
         persistent: bool,
-    ) -> Result<Vec<MySqlRow>, Error> {
+        keep: usize,
+    ) -> Result<(Vec<MySqlRow>, MySqlQueryResult), Error> {
         let mut logger = QueryLogger::new(sql, self.inner.log_settings.clone());
 
+        // granite patch: see `MySqlConnection::queue_before_write`
+        self.queue_waiting(logger.sql().as_str()).await?;
         self.inner.stream.wait_until_ready().await?;
         self.inner.stream.waiting.push_back(Waiting::Result);
         // granite patch: until the query is sent, `waiting` expects a
@@ -413,6 +406,7 @@ impl MySqlConnection {
         let mut columns = Arc::new(Vec::new());
         let mut cached_statement = None;
         let mut rows = Vec::new();
+        let mut done = MySqlQueryResult::default();
 
         let format = {
             let sql = logger.sql().as_str();
@@ -468,13 +462,17 @@ impl MySqlConnection {
 
                 self.inner.status_flags = ok.status;
                 logger.increase_rows_affected(ok.affected_rows);
+                done.extend([MySqlQueryResult {
+                    rows_affected: ok.affected_rows,
+                    last_insert_id: ok.last_insert_id,
+                }]);
 
                 if ok.status.contains(Status::SERVER_MORE_RESULTS_EXISTS) {
                     continue;
                 }
 
                 self.inner.stream.waiting.pop_front();
-                return Ok(rows);
+                return Ok((rows, done));
             }
 
             *self.inner.stream.waiting.front_mut().unwrap() = Waiting::Row;
@@ -524,7 +522,13 @@ impl MySqlConnection {
                     }
 
                     self.inner.stream.waiting.pop_front();
-                    return Ok(rows);
+                    return Ok((rows, done));
+                }
+
+                logger.increment_rows_returned();
+
+                if rows.len() == keep {
+                    continue;
                 }
 
                 let row = match format {
@@ -538,8 +542,6 @@ impl MySqlConnection {
                     columns: Arc::clone(&columns),
                     column_names: Arc::clone(&column_names),
                 });
-
-                logger.increment_rows_returned();
             }
         }
     }
@@ -563,7 +565,31 @@ impl<'c> Executor<'c> for &'c mut MySqlConnection {
             let sql = query.sql();
             let arguments = arguments?;
 
-            self.run_all(sql, arguments, persistent).await
+            let (rows, _) = self
+                .run_all(sql, arguments, persistent, usize::MAX)
+                .await?;
+
+            Ok(rows)
+        })
+    }
+
+    // granite patch: without the row streams (`run_all`).
+    fn execute<'e, 'q, E>(self, mut query: E) -> BoxFuture<'e, Result<MySqlQueryResult, Error>>
+    where
+        'c: 'e,
+        E: Execute<'q, Self::Database>,
+        'q: 'e,
+        E: 'q,
+    {
+        let arguments = query.take_arguments().map_err(Error::Encode);
+        let persistent = query.persistent();
+
+        Box::pin(async move {
+            let sql = query.sql();
+            let arguments = arguments?;
+            let (_, done) = self.run_all(sql, arguments, persistent, 0).await?;
+
+            Ok(done)
         })
     }
 
@@ -593,23 +619,27 @@ impl<'c> Executor<'c> for &'c mut MySqlConnection {
         })
     }
 
-    fn fetch_optional<'e, 'q, E>(self, query: E) -> BoxFuture<'e, Result<Option<MySqlRow>, Error>>
+    // granite patch: without the row streams (`run_all`); rows after the
+    // first are read here, not when the connection is next used.
+    fn fetch_optional<'e, 'q, E>(
+        self,
+        mut query: E,
+    ) -> BoxFuture<'e, Result<Option<MySqlRow>, Error>>
     where
         'c: 'e,
         E: Execute<'q, Self::Database>,
         'q: 'e,
         E: 'q,
     {
-        let mut s = self.fetch_many(query);
+        let arguments = query.take_arguments().map_err(Error::Encode);
+        let persistent = query.persistent();
 
         Box::pin(async move {
-            while let Some(v) = s.try_next().await? {
-                if let Either::Right(r) = v {
-                    return Ok(Some(r));
-                }
-            }
+            let sql = query.sql();
+            let arguments = arguments?;
+            let (mut rows, _) = self.run_all(sql, arguments, persistent, 1).await?;
 
-            Ok(None)
+            Ok(rows.pop())
         })
     }
 

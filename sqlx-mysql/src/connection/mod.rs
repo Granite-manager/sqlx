@@ -57,6 +57,50 @@ pub(crate) struct MySqlConnectionInner {
     // granite patch: a value the application keeps with this connection
     // (see `MySqlConnection::app_tag`)
     app_tag: i64,
+
+    // granite patch: a tag and the text query that sets it, sent with the
+    // next statement that may write (see `MySqlConnection::queue_before_write`)
+    before_write: Option<(i64, String)>,
+}
+
+/// granite patch: anything but a plain `SELECT` may write (a `BEGIN` opens a
+/// transaction that will; a `WITH` can head an `UPDATE` or a `DELETE`, which
+/// it then names), and one that names a user variable may read what was
+/// queued.
+fn may_write(sql: &str) -> bool {
+    let start = sql.trim_start();
+    let first = |word: &str| {
+        start
+            .get(..word.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(word))
+    };
+    let names_a_write = || {
+        start
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("update") || word.eq_ignore_ascii_case("delete"))
+    };
+    let reads = first("select") || (first("with") && !names_a_write());
+    !reads || sql.contains('@')
+}
+
+#[cfg(test)]
+mod may_write_tests {
+    use super::may_write;
+
+    #[test]
+    fn only_a_plain_select_does_not() {
+        assert!(!may_write("SELECT 1"));
+        assert!(!may_write("\n   select id FROM t"));
+        assert!(may_write("SELECT @app_user_id"));
+        assert!(may_write("WITH a AS (SELECT 1) UPDATE t SET x = 1"));
+        assert!(may_write("with a as (select 1) delete from t"));
+        assert!(!may_write(
+            "WITH a AS (SELECT updated_at FROM t WHERE deleted_at IS NULL) SELECT 1"
+        ));
+        assert!(may_write("BEGIN"));
+        assert!(may_write("UPDATE t SET x = 1"));
+        assert!(may_write(""));
+    }
 }
 
 impl MySqlConnection {
@@ -87,6 +131,28 @@ impl MySqlConnection {
             .stream
             .write_packet(crate::protocol::text::Query(sql))?;
         self.inner.stream.pending_ok += 1;
+        Ok(())
+    }
+
+    /// granite patch: `sql` (as [`Self::queue_query`] takes it) goes out
+    /// with the next statement that may write (`may_write`), in one write
+    /// with it; until then nothing is sent, so a connection that only reads
+    /// never pays for it. A later call replaces what still waits; `None`
+    /// drops it. `tag` becomes [`Self::app_tag`] once `sql` is queued.
+    pub fn queue_before_write(&mut self, tag: i64, sql: Option<String>) {
+        self.inner.before_write = sql.map(|sql| (tag, sql));
+    }
+
+    /// granite patch: queues what [`Self::queue_before_write`] left, if
+    /// `sql` may write.
+    pub(crate) async fn queue_waiting(&mut self, sql: &str) -> Result<(), Error> {
+        if self.inner.before_write.is_none() || !may_write(sql) {
+            return Ok(());
+        }
+        if let Some((tag, queued)) = self.inner.before_write.take() {
+            self.queue_query(&queued).await?;
+            self.inner.app_tag = tag;
+        }
         Ok(())
     }
 

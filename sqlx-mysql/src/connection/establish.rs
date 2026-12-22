@@ -31,6 +31,7 @@ impl MySqlConnection {
                 cache_statement: StatementCache::new(options.statement_cache_capacity),
                 result_metadata: Default::default(),
                 app_tag: 0,
+                before_write: None,
                 log_settings: options.log_settings.clone(),
             }),
         })

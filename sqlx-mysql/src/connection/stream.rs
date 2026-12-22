@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::ops::{Deref, DerefMut};
+use std::ops::{ControlFlow, Deref, DerefMut};
 
 use bytes::{Buf, Bytes, BytesMut};
 
@@ -33,8 +33,6 @@ pub struct MySqlStream<S = Box<dyn Socket>> {
     // Still set later means the command was cancelled mid-way, and the
     // connection cannot be trusted (see `wait_until_ready`).
     pub(crate) in_command: bool,
-    // granite patch: a packet's header was read but not its payload.
-    pub(crate) mid_packet: bool,
     // granite patch: queued commands (`MySqlConnection::queue_query`) whose
     // OK has not been read yet. They were written while nothing else was
     // awaited, so their answers come before any later command's: the next
@@ -81,7 +79,6 @@ impl<S: Socket> MySqlStream<S> {
             socket: BufferedSocket::new(socket),
             is_tls: false,
             in_command: false,
-            mid_packet: false,
             pending_ok: 0,
         }
     }
@@ -92,7 +89,7 @@ impl<S: Socket> MySqlStream<S> {
         // response (upstream would read them as that response, or wait for
         // a response that never comes). Refuse: the pool closes the
         // connection and opens another.
-        if self.in_command || self.mid_packet {
+        if self.in_command {
             return Err(err_protocol!(
                 "connection is out of sync: a command was cancelled before its response was read"
             ));
@@ -162,22 +159,50 @@ impl<S: Socket> MySqlStream<S> {
         // https://dev.mysql.com/doc/dev/mysql-server/8.0.12/page_protocol_basic_packets.html
         // https://mariadb.com/kb/en/library/0-packet/#standard-packet
 
-        let mut header: Bytes = self.socket.read(4).await?;
-        self.mid_packet = true;
-
-        // cannot overflow
-        #[allow(clippy::cast_possible_truncation)]
-        let packet_size = header.get_uint_le(3) as usize;
-        let sequence_id = header.get_u8();
+        // granite patch: header and payload are taken from the read buffer
+        // together, once both are there: one `Bytes` a packet instead of
+        // two, and a read cancelled half-way leaves the buffer as it was.
+        let (sequence_id, payload) = self
+            .socket
+            .try_read(|buf| {
+                let Some(&[a, b, c, sequence_id]) = buf.first_chunk::<4>() else {
+                    return Ok(ControlFlow::Continue(4));
+                };
+                let len = 4 + u32::from_le_bytes([a, b, c, 0]) as usize;
+                if buf.len() < len {
+                    return Ok(ControlFlow::Continue(len));
+                }
+                let mut packet = buf.split_to(len).freeze();
+                packet.advance(4);
+                Ok(ControlFlow::Break((sequence_id, packet)))
+            })
+            .await?;
 
         self.sequence_id = sequence_id.wrapping_add(1);
-
-        let payload: Bytes = self.socket.read(packet_size).await?;
-        self.mid_packet = false;
 
         // TODO: packet compression
 
         Ok(payload)
+    }
+
+    /// granite patch: takes the next bytes if they are exactly `expected`
+    /// (whole packets, headers included); otherwise takes nothing. Asks the
+    /// socket for more only while what came so far is the start of
+    /// `expected`, so whole packets are still to come.
+    pub(crate) async fn skip_if_next(&mut self, expected: &[u8]) -> Result<bool, Error> {
+        self.socket
+            .try_read(|buf| {
+                let len = buf.len().min(expected.len());
+                if buf[..len] != expected[..len] {
+                    return Ok(ControlFlow::Break(false));
+                }
+                if len < expected.len() {
+                    return Ok(ControlFlow::Continue(buf.len() + 1));
+                }
+                buf.advance(len);
+                Ok(ControlFlow::Break(true))
+            })
+            .await
     }
 
     // receive the next packet from the database server
@@ -285,7 +310,6 @@ impl<S: Socket> MySqlStream<S> {
             waiting: self.waiting,
             is_tls: self.is_tls,
             in_command: self.in_command,
-            mid_packet: self.mid_packet,
             pending_ok: self.pending_ok,
         }
     }
